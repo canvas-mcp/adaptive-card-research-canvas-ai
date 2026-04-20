@@ -1,0 +1,18 @@
+
+
+services:
+  canvas-ai:
+    build: .
+    container_name: canvas-mcp-assistant
+    ports:
+      - "8501:8501"
+    environment:
+      # Optional: Pass your Canvas credentials directly, or load them from .env
+      - CANVAS_API_TOKEN=${CANVAS_API_TOKEN}
+      - CANVAS_DOMAIN=${CANVAS_DOMAIN}
+      
+      # For a locally running Ollama instance on Mac/Windows, host.docker.internal allows access
+      # On Linux, you may need to use the docker host IP or run with --network=host
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434/v1
+      - OLLAMA_MODEL=gemma4:26b
+    restart: unless-stopped
