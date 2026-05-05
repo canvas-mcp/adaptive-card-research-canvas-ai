@@ -183,9 +183,61 @@ def show_feedback_widget(message_id, user_question, card_json):
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
 
+# Internal Canvas API fields that are never useful to a student.
+# Using a denylist (not a whitelist) so any non-listed field is always preserved.
+_CANVAS_INTERNAL_FIELDS = {
+    # Technical identifiers
+    "uuid", "sis_course_id", "sis_section_id", "sis_user_id", "sis_import_id",
+    "integration_id", "lti_context_id", "lti_1p3_opt_out",
+    # Internal account/term references
+    "account_id", "root_account_id", "enrollment_term_id",
+    # Storage / quota (not useful to students)
+    "storage_quota_mb", "storage_quota_used_mb",
+    # Visibility & syllabus settings
+    "is_public", "is_public_to_auth_users", "public_syllabus",
+    "public_syllabus_to_auth", "public_description",
+    "overridden_course_visibility",
+    # Grading internals
+    "apply_assignment_group_weights", "grading_standard_id",
+    "hide_final_grades", "grading_periods",
+    # Course configuration flags (not student-facing)
+    "default_view", "restrict_enrollments_to_course_dates",
+    "blueprint", "blueprint_restrictions",
+    "blueprint_restrictions_apply_to_locked_types",
+    "template", "course_format", "homeroom_course",
+    # Calendar ICS object
+    "calendar",
+    # Locale / cosmetics
+    "locale", "course_color", "friendly_name",
+    # Passback / LIS
+    "passback_status", "lis_course_offering_sourcedid",
+    # Misc
+    "created_at_tz", "updated_at",
+}
+
+
+def _strip_canvas_internals(obj):
+    """Recursively remove internal Canvas API fields from dicts."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_canvas_internals(v)
+            for k, v in obj.items()
+            if k not in _CANVAS_INTERNAL_FIELDS
+        }
+    if isinstance(obj, list):
+        return [_strip_canvas_internals(x) for x in obj]
+    return obj
+
+
 def _unwrap_canvas_response(parsed: object) -> list:
-    """Unwrap Canvas MCP response into a flat list of items."""
+    """Unwrap Canvas MCP response into a flat list of items.
+    Returns empty list for error responses so they never pollute canvas_data."""
     if isinstance(parsed, dict):
+        # Error responses — never treat as data items.
+        # Canvas MCP wraps errors as {"status":"error","code":"canvas_api_error",...}
+        # so check both the legacy "error" key and the MCP structured error shape.
+        if "error" in parsed or "errors" in parsed or parsed.get("status") == "error":
+            return []
         for key in ("items", "courses", "assignments", "announcements",
                     "modules", "submissions", "grades", "discussions",
                     "pages", "quizzes", "files"):
@@ -193,75 +245,10 @@ def _unwrap_canvas_response(parsed: object) -> list:
                 return parsed[key]
         return [parsed]
     if isinstance(parsed, list):
-        return parsed
+        # Filter out any individual error objects in the list
+        return [x for x in parsed if not (isinstance(x, dict) and ("error" in x or "errors" in x))]
     return []
 
-
-def _flatten_for_card(obj, depth=0):
-    """
-    Safely flatten and reduce Canvas API value complexity.
-    - Removes HTML tags and excessive whitespace
-    - Whitelists only essential fields to prevent giant data tables
-    - Preserves important nested lists (like submission_comments)
-    """
-    if obj is None or obj == "" or obj is False or obj == [] or obj == {}:
-        return None
-    if isinstance(obj, bool) or isinstance(obj, (int, float)):
-        return obj
-    if isinstance(obj, str):
-        s = obj.strip()
-        if len(s) > 10 and '<' in s and '>' in s:
-            import re
-            s = re.sub(r'<[^>]+>', ' ', s)
-            s = s.replace('&nbsp;', ' ')
-            s = re.sub(r'\s+', ' ', s).strip()
-        return s if s else None
-
-    whitelist = {
-        "id", "name", "title", "description", "message", "score", "grade",
-        "points_possible", "due_at", "posted_at", "created_at", "html_url", "url",
-        "body", "author_name", "comment", "text_comment", "submission_comments",
-        "comments", "state", "workflow_state", "rubric_assessment"
-    }
-
-    if isinstance(obj, dict):
-        if depth >= 3:
-            if "comment" in obj: return _flatten_for_card(obj["comment"], depth+1)
-            if "text_comment" in obj: return _flatten_for_card(obj["text_comment"], depth+1)
-            label = (obj.get("name") or obj.get("title") or
-                     obj.get("display_name") or obj.get("subject") or
-                     str(obj.get("id", "")))
-            return label or None
-            
-        cleaned = {}
-        for k, v in obj.items():
-            if k in whitelist or k.endswith("_id") or k.endswith("_date"):
-                flat = _flatten_for_card(v, depth + 1)
-                if flat is not None:
-                    cleaned[k] = flat
-        return cleaned if cleaned else None
-
-    if isinstance(obj, list):
-        if not obj:
-            return None
-        flat_list = [_flatten_for_card(x, depth + 1) for x in obj]
-        flat_list = [x for x in flat_list if x is not None]
-        return flat_list if flat_list else None
-    return obj
-
-
-def _clean_canvas_data(items: list) -> list:
-    """
-    Clean raw Canvas API items for the AC MCP card generator.
-    Removes nulls/empties and flattens nested objects so the LLM
-    sees readable values. NO fields are skipped — all data is preserved.
-    """
-    result = []
-    for item in items:
-        flat = _flatten_for_card(item)
-        if flat:
-            result.append(flat)
-    return result
 
 
 def _result_for_llm(items: list, fn_name: str) -> str:
@@ -329,7 +316,8 @@ async def run_pipeline(user_message, canvas_api_token, canvas_domain_val, model,
 
     llm = OpenAI(base_url=_openai_url, api_key="ollama")
     thinking: list[str] = []
-    canvas_data: list = []
+    canvas_data: list = []          # flat list for total-count tracking
+    canvas_data_by_tool: dict = {}  # grouped by tool name for card generation
 
     emit("__phase__:Connecting to MCP servers")
     emit("Starting Canvas MCP and Adaptive Cards MCP...")
@@ -349,13 +337,17 @@ async def run_pipeline(user_message, canvas_api_token, canvas_domain_val, model,
 
                     messages = [
                         {"role": "system", "content": (
-                            "You are a Canvas LMS data fetcher. "
-                            "Call Canvas tools to fetch ALL data needed to answer the question. "
-                            "Make multiple calls if needed. "
-                            "IMPORTANT: Canvas paginates results. Tool responses include a `has_more` "
-                            "field. If `has_more` is true, call the same tool again with `page: 2`, "
-                            "`page: 3`, etc. until `has_more` is false or no more results come back. "
-                            "Only call tools, no prose. "
+                            "You are a Canvas LMS data fetcher. Your only job is to call Canvas tools "
+                            "and collect ALL data needed to answer the student's question. Never respond with prose.\n\n"
+                            "PAGINATION RULES (critical):\n"
+                            "- Always include per_page: 100 in every tool call that accepts it, to maximise records per request.\n"
+                            "- After each call, check the `has_more` field in the response. If true, call the same tool again with page: 2, page: 3, etc. until has_more is false or the response returns 0 items.\n"
+                            "- Never stop after the first page if has_more is true.\n\n"
+                            "DATA COLLECTION RULES:\n"
+                            "- If the question is about a specific course name or code, first call canvas_list_courses to find its numeric ID, then use that ID for subsequent calls.\n"
+                            "- For announcements: call canvas_list_announcements for each relevant course ID.\n"
+                            "- For grades/assignments: call the relevant tool per course as needed.\n"
+                            "- Collect data from as many sources as needed to fully answer the question.\n\n"
                             f"Canvas domain: {canvas_domain_val}"
                         )},
                         {"role": "user", "content": user_message},
@@ -391,11 +383,24 @@ async def run_pipeline(user_message, canvas_api_token, canvas_domain_val, model,
                                     raw_text = res.content[0].text if res.content else "{}"
                                     try:
                                         parsed = json.loads(raw_text)
-                                        items = _unwrap_canvas_response(parsed)
-                                        canvas_data.extend(items)
-                                        llm_result = _result_for_llm(items, fn_name)
-                                        emit(f"__result__:{len(items)} record(s) returned  —  {len(canvas_data)} total so far")
-                                        thinking.append(f"  -> {len(items)} items (total: {len(canvas_data)})")
+                                        # Check for Canvas API error response before unwrapping
+                                        if isinstance(parsed, dict) and (
+                                            "error" in parsed or "errors" in parsed
+                                            or parsed.get("status") == "error"
+                                        ):
+                                            err_msg = (parsed.get("error") or parsed.get("message")
+                                                       or str(parsed.get("errors", "")))
+                                            llm_result = f"Canvas API error from {fn_name}: {err_msg}"
+                                            thinking.append(f"  -> Canvas error (skipped): {err_msg[:200]}")
+                                        else:
+                                            items = _unwrap_canvas_response(parsed)
+                                            canvas_data.extend(items)
+                                            if fn_name not in canvas_data_by_tool:
+                                                canvas_data_by_tool[fn_name] = []
+                                            canvas_data_by_tool[fn_name].extend(items)
+                                            llm_result = _result_for_llm(items, fn_name)
+                                            emit(f"__result__:{len(items)} record(s) returned  —  {len(canvas_data)} total so far")
+                                            thinking.append(f"  -> {len(items)} items (total: {len(canvas_data)})")
                                     except json.JSONDecodeError:
                                         llm_result = raw_text[:300]
                                         thinking.append(f"  -> raw: {raw_text[:200]}")
@@ -405,92 +410,132 @@ async def run_pipeline(user_message, canvas_api_token, canvas_domain_val, model,
 
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": llm_result})
 
-        thinking.append(f"**Canvas data: {len(canvas_data)} items collected**")
-
-                    emit(f"__phase__:Preparing card data")
-
-                    # ── Phase 2: clean → analyse → generate_card ─────────────
-                    # Phase 2b: LLM Data Transformation — extracts precise fields without hallucination
-                    emit(f"Asking {model} to extract key information (Middle System)...")
-                    # Increase preview length to ensure the LLM has all context
-                    data_preview = json.dumps(card_data)[:10000]
-                    
-                    try:
-                        transform_resp = llm.chat.completions.create(
-                            model=model, 
-                            temperature=0.0,
-                            response_format={"type": "json_object"},
-                            messages=[
-                                {
-                                    "role": "system",
-                                    "content": (
-                                        "You are a highly precise data extraction pipeline. Given a user's question and a raw JSON array from the Canvas LMS API, extract ONLY the 3-5 key properties necessary to answer the question for each item.\n"
-                                        "CRITICAL RULES:\n"
-                                        "1. ONLY return a valid JSON object with a single key 'items' containing the array of transformed objects.\n"
-                                        "2. DO NOT make up data; if a requested field isn't present, omit it or use null. Be strictly factual.\n"
-                                        "3. Keep the keys simple and concise (e.g., 'Title', 'Score', 'Feedback', 'Due Date').\n"
-                                        "4. Do NOT output any markdown, code blocks, or explanatory text. Just pure JSON."
-                                    )
-                                },
-                                {
-                                    "role": "user",
-                                    "content": f"User's Question: {user_message}\n\nRaw Canvas Data:\n{data_preview}"
-                                }
-                            ]
-                        )
-                        
-                        transform_text = (transform_resp.choices[0].message.content or "").strip()
-                        parsed_transform = json.loads(transform_text)
-                        
-                        if isinstance(parsed_transform, dict) and "items" in parsed_transform and isinstance(parsed_transform["items"], list):
-                            transformed_data = parsed_transform["items"]
-                            thinking.append(f"**Data transformed by Middle System:** extracted {len(transformed_data)} items.")
-                        else:
-                            transformed_data = card_data
-                            thinking.append("**Middle system returned invalid JSON structure, using raw data fallback.**")
-                            
-                    except Exception as e:
-                        transformed_data = card_data
-                        thinking.append(f"**Middle system error ({e}), using raw data fallback.**")
-
-                    thinking.append(
-                        f"**Middle System Output** ({len(transformed_data)} items):\n"
-                        f"```json\n{json.dumps(transformed_data[:1], indent=2)[:400]}\n```"
-                    )
-                    emit(f"__result__:Data extraction complete")
+                    thinking.append(f"**Canvas data: {len(canvas_data)} items collected**")
 
                     emit(f"__phase__:Generating Adaptive Card")
-                    emit(f"Calling AC MCP generate_card with {len(card_data)} item(s)...")
-                    thinking.append(f"**generate_card** ({len(card_data)} items)")
 
-                    card_content = (
-                        f"{user_message}\n\n"
-                        f"Guidelines:\n"
-                        f"- Use a clean, minimalist layout.\n"
-                        f"- There are exactly {len(transformed_data)} items, represent them clearly."
+                    # ── Phase 2: raw data → generate_card ────────────────────
+                    # Rename tool keys to clean semantic names so the AC MCP LLM
+                    # understands what each group of data represents.
+                    _KEY_MAP = {
+                        "canvas_list_courses":          "courses",
+                        "canvas_get_course":            "course_detail",
+                        "canvas_list_announcements":    "announcements",
+                        "canvas_list_assignments":      "assignments",
+                        "canvas_get_upcoming_assignments": "upcoming_assignments",
+                        "canvas_get_submission":        "submission",
+                        "canvas_list_modules":          "modules",
+                        "canvas_get_grades":            "grades",
+                        "canvas_get_user_profile":      "user_profile",
+                        "canvas_get_dashboard_cards":   "dashboard_cards",
+                        "canvas_list_discussions":      "discussions",
+                    }
+                    card_data = {
+                        _KEY_MAP.get(tool, tool): _strip_canvas_internals(items)
+                        for tool, items in canvas_data_by_tool.items()
+                        if items  # skip empty groups
+                    }
+                    total_items = len(canvas_data)
+
+                    # When Canvas returned nothing, generate an informative "no data" card
+                    # instead of letting the AC MCP receive empty data and produce a blank card.
+                    if not card_data:
+                        emit("__result__:Canvas returned no data — generating answer card")
+                        card_data = {"result": [{"question": user_message, "answer": "no_results"}]}
+                        card_content = (
+                            f"The student asked: \"{user_message}\"\n\n"
+                            "Canvas was checked and returned zero results, which means the answer to the question is simply 'no' or 'none'.\n\n"
+                            "Generate a card that DIRECTLY ANSWERS the student's question in plain language. "
+                            "Examples of good answers:\n"
+                            "- 'No, you don't have any upcoming assignments this week.'\n"
+                            "- 'There are no recent announcements in your courses.'\n"
+                            "- 'You have no pending submissions right now.'\n\n"
+                            "Be direct, friendly, and specific to the question asked. "
+                            "Do NOT say 'no data found' or 'Canvas returned no results' — just answer the question naturally.\n\n"
+                            "LAYOUT RULES (mandatory): NEVER use the Table element. Use a simple Container with TextBlock elements."
+                        )
+                        thinking.append("**No Canvas data** — generating direct answer card")
+
+                    else:
+                        # Reorder card_data so primary sections appear FIRST in the JSON.
+                        # The AC MCP slices at a char limit — primary data must survive truncation.
+                        q_lower = user_message.lower()
+                        _RELEVANCE = {
+                            "announcements":        ["announcement", "news", "update", "notice"],
+                            "assignments":          ["assignment", "task", "homework", "work"],
+                            "upcoming_assignments": ["upcoming", "due", "deadline", "soon"],
+                            "grades":               ["grade", "score", "mark", "result", "gpa"],
+                            "submission":           ["submission", "submit", "submitted", "hand in", "file", "attachment", "upload"],
+                            "courses":              ["course", "class", "enrol", "enroll"],
+                            "modules":              ["module", "section", "unit", "week"],
+                            "discussions":          ["discussion", "forum", "thread", "post"],
+                            "user_profile":         ["profile", "account", "me", "my info"],
+                            "dashboard_cards":      ["dashboard", "overview", "summary"],
+                        }
+                        data_keys = list(card_data.keys())
+                        primary = [k for k in data_keys if any(kw in q_lower for kw in _RELEVANCE.get(k, [k]))]
+                        if not primary:
+                            primary = data_keys
+
+                        # Only pass primary data to the card generator — secondary data was
+                        # fetched for context but must never appear in the card unsolicited.
+                        card_data = {k: card_data[k] for k in primary}
+
+                        primary_detail = ", ".join(
+                            f"'{k}' ({len(card_data[k])} items)" for k in primary
+                        )
+                        card_content = (
+                            f"{user_message}\n\n"
+                            f"Show ONLY this data: {primary_detail}. "
+                            f"Show ALL items from every section listed above — nothing else.\n"
+                            f"Do NOT add sections, headings, or data not listed above.\n\n"
+                            f"LAYOUT RULES (mandatory):\n"
+                            f"- NEVER use the Table element. It produces unusable squished columns.\n"
+                            f"- For a list of items: use a separate Container per item, each with a ColumnSet or FactSet inside.\n"
+                            f"- For key-value data: use FactSet.\n"
+                            f"- For metrics/stats: use ColumnSet with TextBlock values.\n"
+                            f"- Choose the layout that makes the data most readable, NOT the most compact.\n"
+                            f"- For every html_url field in the data: add an ActionSet with Action.OpenUrl (label: 'Open in Canvas', 'View Assignment', 'Submit', etc. — pick the most specific label). NEVER show a URL as plain text."
+                        )
+
+                    sections_summary = {k: len(v) for k, v in card_data.items()}
+                    emit(f"Generating card with {model} — {total_items} record(s) in sections: {sections_summary}...")
+                    thinking.append(f"**Card generation (Ollama)** — sections: {sections_summary}")
+
+                    # AC MCP generate_card without Anthropic/OpenAI key is fully deterministic:
+                    # it always picks Table for list-like data and ignores any layout instructions.
+                    # We generate through Ollama so the layout rules in card_content are obeyed,
+                    # then use AC MCP only for validate + optimize (which are always deterministic).
+                    data_json = json.dumps(card_data, separators=(",", ":"), ensure_ascii=False)
+                    card_prompt = (
+                        "You are an Adaptive Cards 1.5 JSON expert.\n"
+                        "Output ONLY the raw JSON object — no markdown fences, no explanation.\n\n"
+                        f"TASK:\n{card_content}\n\n"
+                        f"DATA:\n{data_json}\n\n"
+                        "Output the AdaptiveCard JSON now (start with { end with })."
                     )
+
                     try:
-                        res = await ac_session.call_tool("generate_card", {
-                            "content": card_content,
-                            "data": transformed_data,
-                            "intent": "list",
-                            "version": "1.6",
-                        })
-                        raw = res.content[0].text if res.content else ""
-                        summary = res.content[1].text[:200] if len(res.content) > 1 else ""
+                        cr = llm.chat.completions.create(
+                            model=model,
+                            messages=[{"role": "user", "content": card_prompt}],
+                            temperature=0.1,
+                        )
+                        raw = cr.choices[0].message.content or ""
                         card = parse_card_json(raw)
                         if card is None:
                             raise ValueError(
-                                f"AC MCP generate_card returned no valid AdaptiveCard JSON.\n"
-                                f"Raw output ({len(raw)} chars):\n{raw[:800]}"
+                                f"Ollama returned no valid AdaptiveCard JSON.\n"
+                                f"Raw ({len(raw)} chars):\n{raw[:600]}"
                             )
-                        thinking.append(f"  -> card generated | {summary}")
+                        thinking.append(f"  -> card generated ({len(card.get('body', []))} body elements)")
                         emit(f"__result__:Card generated ({len(card.get('body', []))} body elements)")
                     except Exception as exc:
                         card_error = str(exc)
-                        thinking.append(f"**generate_card FAILED**:\n```\n{card_error}\n```")
+                        thinking.append(f"**Card generation FAILED**:\n```\n{card_error}\n```")
                         emit("__done__")
-                        return None, len(canvas_data), thinking, f"generate_card failed:\n\n{card_error}"
+                        return None, len(canvas_data), thinking, f"Card generation failed:\n\n{card_error}"
+
 
                     # Phase 2c: validate
                     emit(f"__phase__:Validating & optimizing")

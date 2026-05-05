@@ -118,6 +118,7 @@ ${buildHostSection(host)}
 - **Gallery/Media cards**: TextBlock(style:"heading") → ImageSet(imageSize:"medium") or ColumnSet grid of Image cards. Include altText on every image.
 
 ## Anti-patterns (NEVER do these)
+- NEVER use the Table element under any circumstances — it produces unreadable cards with squished columns. Use FactSet for key-value data, Container+ColumnSet for structured items, or a list of Containers for arrays of records.
 - NEVER omit "wrap": true on TextBlock — text will be silently clipped on every host.
 - NEVER use Action.Submit in new cards — always use Action.Execute (except Webex v1.3).
 - NEVER nest containers more than 4 levels deep — cards become unreadable and may fail to render.
@@ -180,7 +181,7 @@ export function buildUserPrompt(options: {
         ? options.data
         : JSON.stringify(options.data);
     parts.push(
-      `\n## Data to incorporate\n\`\`\`json\n${dataStr.slice(0, 12000)}\n\`\`\``
+      `\n## Data to incorporate\n\`\`\`json\n${dataStr.slice(0, 40000)}\n\`\`\``
     );
   }
 

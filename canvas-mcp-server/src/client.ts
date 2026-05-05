@@ -1,8 +1,7 @@
-// src/client.ts
+// src/client.ts — GraphQL-first Canvas client, verified against fhict.instructure.com schema
 
-import axios, { AxiosInstance, AxiosError } from 'axios';
-import { 
-  CanvasCourse, 
+import {
+  CanvasCourse,
   CanvasAssignment,
   CanvasSubmission,
   CanvasUser,
@@ -41,762 +40,895 @@ import {
   ListAccountUsersArgs
 } from './types.js';
 
+interface GQLResponse<T> {
+  data?: T;
+  errors?: Array<{ message: string; locations?: unknown; path?: string[] }>;
+}
+
+// Map GQL __typename from ModuleItemInterface to CanvasModuleItemType
+const ITEM_TYPE_MAP: Record<string, string> = {
+  Assignment: 'Assignment', Discussion: 'Discussion', Page: 'Page',
+  Quiz: 'Quiz', File: 'File', ExternalTool: 'ExternalTool',
+  ExternalUrl: 'ExternalUrl', SubHeader: 'SubHeader'
+};
+
 export class CanvasClient {
-  private client: AxiosInstance;
-  private baseURL: string;
-  private maxRetries: number = 3;
-  private retryDelay: number = 1000;
+  private readonly gqlEndpoint: string;
+  private readonly restBase: string;
+  private readonly headers: Record<string, string>;
+  private readonly maxRetries: number;
+  private readonly retryDelay: number;
 
   constructor(token: string, domain: string, options?: { maxRetries?: number; retryDelay?: number }) {
-    this.baseURL = `https://${domain}/api/v1`;
+    this.gqlEndpoint = `https://${domain}/api/graphql`;
+    this.restBase = `https://${domain}/api/v1`;
     this.maxRetries = options?.maxRetries ?? 3;
     this.retryDelay = options?.retryDelay ?? 1000;
+    this.headers = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    };
+  }
 
-    this.client = axios.create({
-      baseURL: this.baseURL,
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 30000 // 30 second timeout
+  // ─── Core transport ───────────────────────────────────────────────────────
+
+  private sleep(ms: number) { return new Promise<void>(r => setTimeout(r, ms)); }
+
+  private isRetryable(err: unknown): boolean {
+    if (err instanceof CanvasAPIError) return err.statusCode === 429 || (err.statusCode ?? 0) >= 500;
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    return msg.includes('timeout') || msg.includes('rate limit');
+  }
+
+  private async withRetry<T>(fn: () => Promise<T>, attempt = 0): Promise<T> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt < this.maxRetries && this.isRetryable(err)) {
+        const delay = this.retryDelay * Math.pow(2, attempt);
+        console.error(`[Canvas] retry ${attempt + 1}/${this.maxRetries} in ${delay}ms`);
+        await this.sleep(delay);
+        return this.withRetry(fn, attempt + 1);
+      }
+      throw err;
+    }
+  }
+
+  // Public so index.ts can expose canvas_graphql tool
+  async gql<T>(document: string, variables?: Record<string, unknown>): Promise<T> {
+    return this.withRetry(async () => {
+      console.error(`[Canvas GQL] ${document.trim().split('\n')[0]}`);
+      const res = await fetch(this.gqlEndpoint, {
+        method: 'POST',
+        headers: this.headers,
+        body: JSON.stringify({ query: document, variables }),
+        signal: AbortSignal.timeout(30_000)
+      });
+
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new CanvasAPIError(`Canvas GraphQL HTTP ${res.status}: ${text.slice(0, 200)}`, res.status, text);
+      }
+
+      const json = (await res.json()) as GQLResponse<T>;
+      if (json.errors?.length) {
+        throw new CanvasAPIError(
+          `Canvas GraphQL error: ${json.errors.map(e => e.message).join('; ')}`,
+          200,
+          json.errors
+        );
+      }
+      if (json.data === undefined) throw new CanvasAPIError('Canvas GraphQL returned no data', 200, json);
+      return json.data;
     });
-
-    this.setupInterceptors();
   }
 
-  private setupInterceptors(): void {
-    // Request interceptor for logging
-    this.client.interceptors.request.use(
-      (config) => {
-        console.error(`[Canvas API] ${config.method?.toUpperCase()} ${config.url}`);
-        return config;
-      },
-      (error) => {
-        console.error('[Canvas API] Request error:', error.message || error);
-        return Promise.reject(error);
+  // ─── REST helpers ─────────────────────────────────────────────────────────
+
+  private async restFetch<T>(method: string, path: string, body?: unknown, params?: Record<string, unknown>): Promise<T> {
+    return this.withRetry(async () => {
+      const url = new URL(`${this.restBase}${path}`);
+      if (params) {
+        for (const [k, v] of Object.entries(params)) {
+          if (v == null) continue;
+          if (Array.isArray(v)) v.forEach(i => url.searchParams.append(`${k}[]`, String(i)));
+          else url.searchParams.set(k, String(v));
+        }
       }
-    );
 
-    // Response interceptor for pagination and retry logic
-    this.client.interceptors.response.use(
-      async (response) => {
-        const { headers, data } = response;
-        const linkHeader = headers.link;
-        const contentType = headers['content-type'] || '';
+      console.error(`[Canvas REST] ${method} ${path}`);
+      const res = await fetch(url.toString(), {
+        method,
+        headers: this.headers,
+        body: body != null ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(30_000)
+      });
 
-        // Only handle pagination for JSON responses
-        if (Array.isArray(data) && linkHeader && contentType.includes('application/json')) {
-          let allData = [...data];
-          let nextUrl = this.getNextPageUrl(linkHeader);
-
-          while (nextUrl) {
-            const nextResponse = await this.client.get(nextUrl);
-            allData = [...allData, ...nextResponse.data];
-            nextUrl = this.getNextPageUrl(nextResponse.headers.link);
-          }
-
-          response.data = allData;
-        }
-
-        return response;
-      },
-      async (error: AxiosError) => {
-        const config = error.config as any;
-        
-        // Retry logic for specific errors
-        if (this.shouldRetry(error) && config && config.__retryCount < this.maxRetries) {
-          config.__retryCount = config.__retryCount || 0;
-          config.__retryCount++;
-          
-          const delay = this.retryDelay * Math.pow(2, config.__retryCount - 1); // Exponential backoff
-          console.error(`[Canvas API] Retrying request (${config.__retryCount}/${this.maxRetries}) after ${delay}ms`);
-          
-          await this.sleep(delay);
-          return this.client.request(config);
-        }
-
-        // Transform error with better handling for non-JSON responses
-        if (error.response) {
-          const { status, data, headers } = error.response;
-          const contentType = headers?.['content-type'] || 'unknown';
-          console.error(`[Canvas API] Error response: ${status}, Content-Type: ${contentType}, Data type: ${typeof data}`);
-          
-          let errorMessage: string;
-          
-          try {
-            // Check if data is already a string (HTML error pages, plain text, etc.)
-            if (typeof data === 'string') {
-              errorMessage = data.length > 200 ? data.substring(0, 200) + '...' : data;
-            } else if (data && typeof data === 'object') {
-              // Handle structured Canvas API error responses
-              if ((data as any)?.message) {
-                errorMessage = (data as any).message;
-              } else if ((data as any)?.errors && Array.isArray((data as any).errors)) {
-                errorMessage = (data as any).errors.map((err: any) => err.message || err).join(', ');
-              } else {
-                errorMessage = JSON.stringify(data);
-              }
-            } else {
-              errorMessage = String(data);
-            }
-          } catch (jsonError) {
-            // Fallback if JSON operations fail
-            errorMessage = String(data);
-          }
-          
-          throw new CanvasAPIError(
-            `Canvas API Error (${status}): ${errorMessage}`, 
-            status, 
-            data
-          );
-        }
-        
-        // Handle network errors or other issues
-        if (error.request) {
-          console.error('[Canvas API] Network error - no response received:', error.message);
-          throw new CanvasAPIError(
-            `Network error: ${error.message}`,
-            0,
-            null
-          );
-        }
-        
-        console.error('[Canvas API] Unexpected error:', error.message);
-        throw error;
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new CanvasAPIError(`Canvas REST ${res.status}: ${text.slice(0, 200)}`, res.status, text);
       }
-    );
+
+      if (res.status === 204 || res.headers.get('content-length') === '0') return undefined as unknown as T;
+
+      const data = (await res.json()) as T;
+      if (Array.isArray(data)) {
+        const next = this.nextLink(res.headers.get('link') ?? '');
+        if (next) {
+          const more = await this.restFollowPages<unknown[]>(next);
+          return [...(data as unknown[]), ...more] as unknown as T;
+        }
+      }
+      return data;
+    });
   }
 
-  private shouldRetry(error: AxiosError): boolean {
-    if (!error.response) return true; // Network errors
-    
-    const status = error.response.status;
-    return status === 429 || status >= 500; // Rate limit or server errors
+  private async restFollowPages<T extends unknown[]>(url: string): Promise<T> {
+    const res = await fetch(url, { headers: this.headers, signal: AbortSignal.timeout(30_000) });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new CanvasAPIError(`Canvas REST ${res.status}: ${text.slice(0, 200)}`, res.status, text);
+    }
+    const data = (await res.json()) as T;
+    const next = this.nextLink(res.headers.get('link') ?? '');
+    if (next && Array.isArray(data)) {
+      const more = await this.restFollowPages<unknown[]>(next);
+      return [...data, ...more] as unknown as T;
+    }
+    return data;
   }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
+  private nextLink(header: string): string | null {
+    for (const part of header.split(',')) {
+      if (part.includes('rel="next"')) {
+        const m = part.match(/<(.+?)>/);
+        return m ? m[1] : null;
+      }
+    }
+    return null;
   }
 
-  private getNextPageUrl(linkHeader: string): string | null {
-    const links = linkHeader.split(',');
-    const nextLink = links.find(link => link.includes('rel="next"'));
-    if (!nextLink) return null;
+  private restGet<T>(path: string, params?: Record<string, unknown>) {
+    return this.restFetch<T>('GET', path, undefined, params);
+  }
+  private restPost<T>(path: string, body?: unknown)  { return this.restFetch<T>('POST', path, body); }
+  private restPut<T>(path: string, body?: unknown)   { return this.restFetch<T>('PUT',  path, body); }
+  private restDelete(path: string)                   { return this.restFetch<void>('DELETE', path); }
 
-    const match = nextLink.match(/<(.+?)>/);
-    return match ? match[1] : null;
+  // ─── Node mappers ─────────────────────────────────────────────────────────
+
+  private mapCourse(n: any): CanvasCourse {
+    return {
+      id: Number(n._id),
+      name: n.name,
+      course_code: n.courseCode ?? '',
+      workflow_state: n.state ?? 'available',
+      // Course GQL has account: { _id } not accountId; startAt/endAt live on term
+      account_id: Number(n.account?._id ?? 0),
+      start_at: n.term?.startAt ?? null,
+      end_at: n.term?.endAt ?? null,
+      syllabus_body: n.syllabusBody,
+      term: n.term ? { id: Number(n.term._id), name: n.term.name, start_at: n.term.startAt ?? null, end_at: n.term.endAt ?? null } : undefined,
+      total_students: n.usersConnectionCount ?? n.total_students
+    } as CanvasCourse;
   }
 
-  // ---------------------
-  // HEALTH CHECK
-  // ---------------------
+  private mapAssignment(n: any, courseId?: number): CanvasAssignment {
+    return {
+      id: Number(n._id),
+      course_id: courseId ?? Number(n.courseId ?? 0),
+      name: n.name ?? n.title ?? '',
+      description: n.description ?? '',
+      due_at: n.dueAt ?? null,
+      lock_at: n.lockAt ?? null,
+      unlock_at: n.unlockAt ?? null,
+      points_possible: n.pointsPossible ?? 0,
+      position: n.position ?? 0,
+      submission_types: n.submissionTypes ?? [],
+      assignment_group_id: Number(n.assignmentGroup?._id ?? 0),
+      assignment_group: n.assignmentGroup ? {
+        id: Number(n.assignmentGroup._id), name: n.assignmentGroup.name,
+        position: 0, weight: n.assignmentGroup.groupWeight ?? 0, group_weight: n.assignmentGroup.groupWeight ?? 0
+      } : undefined,
+      html_url: n.htmlUrl ?? '',
+      published: n.published ?? false,
+      grading_type: n.gradingType ?? 'points'
+    } as CanvasAssignment;
+  }
+
+  private mapEnrollment(n: any, courseId?: number): CanvasEnrollment {
+    return {
+      id: Number(n._id ?? 0),
+      user_id: Number(n.user?._id ?? n.userId ?? 0),
+      course_id: courseId ?? Number(n.course?._id ?? 0),
+      type: n.type ?? 'StudentEnrollment',
+      role: n.type ?? 'StudentEnrollment',
+      enrollment_state: n.enrollmentState ?? n.state ?? 'active',
+      grades: n.grades ? {
+        current_score: n.grades.currentScore ?? null,
+        final_score: n.grades.finalScore ?? null,
+        current_grade: n.grades.currentGrade ?? null,
+        final_grade: n.grades.finalGrade ?? null,
+        override_score: n.grades.overrideScore ?? null,
+        override_grade: n.grades.overrideGrade ?? null
+      } : undefined,
+      user: n.user ? {
+        id: Number(n.user._id), name: n.user.name ?? '',
+        sortable_name: n.user.sortableName ?? '', short_name: n.user.shortName ?? '',
+        sis_user_id: null, email: n.user.email ?? '', avatar_url: n.user.avatarUrl ?? ''
+      } : undefined
+    } as CanvasEnrollment;
+  }
+
+  private mapModule(n: any): CanvasModule {
+    // Module.progression.workflowState gives the user's progress state (locked/unlocked/started/completed)
+    const state = n.progression?.workflowState ?? (n.published ? 'unlocked' : 'locked');
+    return {
+      id: Number(n._id),
+      name: n.name ?? '',
+      position: n.position ?? 0,
+      unlock_at: n.unlockAt ?? null,
+      require_sequential_progress: n.requireSequentialProgress ?? false,
+      prerequisite_module_ids: [], // ModulePrerequisite has no _id in GQL
+      state: state as any,
+      completed_at: n.progression?.completedAt ?? null,
+      items_count: n.moduleItems?.length ?? 0,
+      items_url: '',
+      items: (n.moduleItems ?? []).map((i: any) => this.mapModuleItem(i))
+    };
+  }
+
+  private mapModuleItem(i: any): CanvasModuleItem {
+    const typename = i.content?.__typename ?? '';
+    return {
+      id: Number(i._id),
+      title: i.title ?? '',
+      type: (ITEM_TYPE_MAP[typename] ?? 'SubHeader') as any,
+      module_id: Number(i.module?._id ?? 0),
+      position: i.position ?? 0,
+      indent: i.indent ?? 0,
+      html_url: i.moduleItemUrl ?? i.url ?? '',
+      url: i.url ?? undefined,
+      published: i.published ?? false
+    };
+  }
+
+  // ─── Health check ─────────────────────────────────────────────────────────
+
   async healthCheck(): Promise<{ status: 'ok' | 'error'; timestamp: string; user?: any }> {
     try {
       const user = await this.getUserProfile();
-      return {
-        status: 'ok',
-        timestamp: new Date().toISOString(),
-        user: { id: user.id, name: user.name }
-      };
-    } catch (error) {
-      return {
-        status: 'error',
-        timestamp: new Date().toISOString()
-      };
+      return { status: 'ok', timestamp: new Date().toISOString(), user: { id: user.id, name: user.name } };
+    } catch {
+      return { status: 'error', timestamp: new Date().toISOString() };
     }
   }
 
-  // ---------------------
-  // COURSES (Enhanced)
-  // ---------------------
-  async listCourses(includeEnded: boolean = false): Promise<CanvasCourse[]> {
-    const params: any = {
-      include: ['total_students', 'teachers', 'term', 'course_progress']
-    };
+  // ─── Courses ──────────────────────────────────────────────────────────────
 
-    if (!includeEnded) {
-      params.state = ['available', 'completed'];
-    }
-
-    const response = await this.client.get('/courses', { params });
-    return response.data;
+  async listCourses(includeEnded = false): Promise<CanvasCourse[]> {
+    const data = await this.gql<{ allCourses: any[] }>(`
+      query ListCourses {
+        allCourses {
+          _id name courseCode state
+          account { _id }
+          term { _id name startAt endAt }
+        }
+      }
+    `);
+    let courses = (data.allCourses ?? []).map(n => this.mapCourse(n));
+    if (!includeEnded) courses = courses.filter(c => c.workflow_state === 'available' || c.workflow_state === 'completed');
+    return courses;
   }
 
   async getCourse(courseId: number): Promise<CanvasCourse> {
-    const response = await this.client.get(`/courses/${courseId}`, {
-      params: {
-        include: ['total_students', 'teachers', 'term', 'course_progress', 'sections', 'syllabus_body']
+    const data = await this.gql<{ course: any }>(`
+      query GetCourse($id: ID!) {
+        course(id: $id) {
+          _id name courseCode state syllabusBody
+          account { _id }
+          term { _id name startAt endAt }
+          usersConnectionCount
+        }
       }
-    });
-    return response.data;
+    `, { id: String(courseId) });
+    if (!data.course) throw new CanvasAPIError(`Course ${courseId} not found`, 404);
+    return this.mapCourse(data.course);
   }
 
   async createCourse(args: CreateCourseArgs): Promise<CanvasCourse> {
     const { account_id, ...courseData } = args;
-    const response = await this.client.post(`/accounts/${account_id}/courses`, {
-      course: courseData
-    });
-    return response.data;
+    return this.restPost<CanvasCourse>(`/accounts/${account_id}/courses`, { course: courseData });
   }
 
   async updateCourse(args: UpdateCourseArgs): Promise<CanvasCourse> {
-    const { course_id, ...courseData } = args;
-    const response = await this.client.put(`/courses/${course_id}`, {
-      course: courseData
-    });
-    return response.data;
+    const { course_id, ...rest } = args;
+    return this.restPut<CanvasCourse>(`/courses/${course_id}`, { course: rest });
   }
 
   async deleteCourse(courseId: number): Promise<void> {
-    await this.client.delete(`/courses/${courseId}`);
+    await this.restDelete(`/courses/${courseId}`);
   }
 
-  // ---------------------
-  // ASSIGNMENTS (Enhanced)
-  // ---------------------
-  async listAssignments(courseId: number, includeSubmissions: boolean = false): Promise<CanvasAssignment[]> {
-    const params: any = {
-      include: ['assignment_group', 'rubric', 'due_at']
-    };
-    
-    if (includeSubmissions) {
-      params.include.push('submission');
-    }
+  // ─── Assignments ──────────────────────────────────────────────────────────
 
-    const response = await this.client.get(`/courses/${courseId}/assignments`, { params });
-    return response.data;
+  async listAssignments(courseId: number, includeSubmissions = false): Promise<CanvasAssignment[]> {
+    const submFrag = includeSubmissions ? `
+      submissionsConnection {
+        nodes { _id submittedAt score grade attempt state late missing }
+      }` : '';
+
+    const data = await this.gql<{ course: { assignmentsConnection: { nodes: any[] } } }>(`
+      query ListAssignments($courseId: ID!) {
+        course(id: $courseId) {
+          assignmentsConnection {
+            nodes {
+              _id name description dueAt lockAt unlockAt pointsPossible position
+              submissionTypes htmlUrl published gradingType
+              assignmentGroup { _id name groupWeight }
+              ${submFrag}
+            }
+          }
+        }
+      }
+    `, { courseId: String(courseId) });
+    return (data.course?.assignmentsConnection?.nodes ?? []).map(n => this.mapAssignment(n, courseId));
   }
 
-  async getAssignment(courseId: number, assignmentId: number, includeSubmission: boolean = false): Promise<CanvasAssignment> {
-    const params: any = {
-      include: ['assignment_group', 'rubric']
-    };
-    
-    if (includeSubmission) {
-      params.include.push('submission');
-    }
+  async getAssignment(courseId: number, assignmentId: number, includeSubmission = false): Promise<CanvasAssignment> {
+    const submFrag = includeSubmission ? `
+      submissionsConnection {
+        nodes { _id submittedAt score grade attempt state late missing
+          commentsConnection { nodes { _id comment createdAt author { _id name } } }
+        }
+      }` : '';
 
-    const response = await this.client.get(`/courses/${courseId}/assignments/${assignmentId}`, { params });
-    return response.data;
+    const data = await this.gql<{ course: { assignment: any } }>(`
+      query GetAssignment($courseId: ID!, $id: ID!) {
+        course(id: $courseId) {
+          assignment(id: $id) {
+            _id name description dueAt lockAt unlockAt pointsPossible position
+            submissionTypes htmlUrl published gradingType
+            assignmentGroup { _id name groupWeight }
+            ${submFrag}
+          }
+        }
+      }
+    `, { courseId: String(courseId), id: String(assignmentId) });
+    if (!data.course?.assignment) throw new CanvasAPIError(`Assignment ${assignmentId} not found`, 404);
+    return this.mapAssignment(data.course.assignment, courseId);
   }
 
   async createAssignment(args: CreateAssignmentArgs): Promise<CanvasAssignment> {
-    const { course_id, ...assignmentData } = args;
-    const response = await this.client.post(`/courses/${course_id}/assignments`, {
-      assignment: assignmentData
+    const { course_id, ...rest } = args;
+    const data = await this.gql<{ createAssignment: { assignment: any; errors: any[] } }>(`
+      mutation CreateAssignment($input: CreateAssignmentInput!) {
+        createAssignment(input: $input) {
+          assignment {
+            _id name description dueAt lockAt unlockAt pointsPossible position
+            submissionTypes htmlUrl published gradingType
+            assignmentGroup { _id name groupWeight }
+          }
+          errors { attribute message }
+        }
+      }
+    `, {
+      input: {
+        courseId: String(course_id), name: rest.name, description: rest.description,
+        dueAt: rest.due_at, lockAt: rest.lock_at, unlockAt: rest.unlock_at,
+        pointsPossible: rest.points_possible, gradingType: rest.grading_type,
+        submissionTypes: rest.submission_types, published: rest.published
+      }
     });
-    return response.data;
+    if (data.createAssignment.errors?.length) {
+      throw new CanvasAPIError(`createAssignment: ${data.createAssignment.errors.map((e: any) => `${e.attribute}: ${e.message}`).join('; ')}`);
+    }
+    return this.mapAssignment(data.createAssignment.assignment, course_id);
   }
 
   async updateAssignment(args: UpdateAssignmentArgs): Promise<CanvasAssignment> {
-    const { course_id, assignment_id, ...assignmentData } = args;
-    const response = await this.client.put(
-      `/courses/${course_id}/assignments/${assignment_id}`,
-      { assignment: assignmentData }
-    );
-    return response.data;
-  }
-
-  async deleteAssignment(courseId: number, assignmentId: number): Promise<void> {
-    await this.client.delete(`/courses/${courseId}/assignments/${assignmentId}`);
-  }
-
-  // ---------------------
-  // ASSIGNMENT GROUPS
-  // ---------------------
-  async listAssignmentGroups(courseId: number): Promise<CanvasAssignmentGroup[]> {
-    const response = await this.client.get(`/courses/${courseId}/assignment_groups`, {
-      params: {
-        include: ['assignments']
+    const { course_id, assignment_id, ...rest } = args;
+    const data = await this.gql<{ updateAssignment: { assignment: any; errors: any[] } }>(`
+      mutation UpdateAssignment($input: UpdateAssignmentInput!) {
+        updateAssignment(input: $input) {
+          assignment {
+            _id name description dueAt lockAt unlockAt pointsPossible position
+            submissionTypes htmlUrl published gradingType
+            assignmentGroup { _id name groupWeight }
+          }
+          errors { attribute message }
+        }
+      }
+    `, {
+      input: {
+        id: String(assignment_id), name: rest.name, description: rest.description,
+        dueAt: rest.due_at, lockAt: rest.lock_at, unlockAt: rest.unlock_at,
+        pointsPossible: rest.points_possible, gradingType: rest.grading_type,
+        submissionTypes: rest.submission_types, published: rest.published
       }
     });
-    return response.data;
+    if (data.updateAssignment.errors?.length) {
+      throw new CanvasAPIError(`updateAssignment: ${data.updateAssignment.errors.map((e: any) => `${e.attribute}: ${e.message}`).join('; ')}`);
+    }
+    return this.mapAssignment(data.updateAssignment.assignment, course_id);
+  }
+
+  async deleteAssignment(_courseId: number, assignmentId: number): Promise<void> {
+    await this.gql(`
+      mutation DeleteAssignment($id: ID!) {
+        deleteAssignment(input: { id: $id }) {
+          assignment { _id }
+          errors { attribute message }
+        }
+      }
+    `, { id: String(assignmentId) });
+  }
+
+  // ─── Assignment groups ────────────────────────────────────────────────────
+
+  async listAssignmentGroups(courseId: number): Promise<CanvasAssignmentGroup[]> {
+    const data = await this.gql<{ course: { assignmentGroupsConnection: { nodes: any[] } } }>(`
+      query ListAssignmentGroups($courseId: ID!) {
+        course(id: $courseId) {
+          assignmentGroupsConnection {
+            nodes {
+              _id name position groupWeight
+              assignmentsConnection {
+                nodes { _id name dueAt pointsPossible published submissionTypes }
+              }
+            }
+          }
+        }
+      }
+    `, { courseId: String(courseId) });
+    return (data.course?.assignmentGroupsConnection?.nodes ?? []).map((n: any) => ({
+      id: Number(n._id), name: n.name, position: n.position ?? 0,
+      weight: n.groupWeight ?? 0, group_weight: n.groupWeight ?? 0,
+      assignments: (n.assignmentsConnection?.nodes ?? []).map((a: any) => this.mapAssignment(a, courseId))
+    }));
   }
 
   async getAssignmentGroup(courseId: number, groupId: number): Promise<CanvasAssignmentGroup> {
-    const response = await this.client.get(`/courses/${courseId}/assignment_groups/${groupId}`, {
-      params: {
-        include: ['assignments']
-      }
-    });
-    return response.data;
+    return this.restGet<CanvasAssignmentGroup>(`/courses/${courseId}/assignment_groups/${groupId}`, { include: ['assignments'] });
   }
 
-  // ---------------------
-  // SUBMISSIONS (Enhanced for Students)
-  // ---------------------
+  // ─── Submissions ──────────────────────────────────────────────────────────
+
   async getSubmissions(courseId: number, assignmentId: number): Promise<CanvasSubmission[]> {
-    const response = await this.client.get(
-      `/courses/${courseId}/assignments/${assignmentId}/submissions`,
-      {
-        params: {
-          include: ['submission_comments', 'rubric_assessment', 'assignment']
+    const data = await this.gql<{ course: { assignment: { submissionsConnection: { nodes: any[] } } } }>(`
+      query GetSubmissions($courseId: ID!, $assignmentId: ID!) {
+        course(id: $courseId) {
+          assignment(id: $assignmentId) {
+            submissionsConnection {
+              nodes {
+                _id userId assignmentId submittedAt score grade attempt state
+                body url late missing
+                commentsConnection {
+                  nodes { _id comment createdAt author { _id name } }
+                }
+              }
+            }
+          }
         }
       }
-    );
-    return response.data;
+    `, { courseId: String(courseId), assignmentId: String(assignmentId) });
+
+    return (data.course?.assignment?.submissionsConnection?.nodes ?? []).map((n: any) => ({
+      id: Number(n._id), assignment_id: Number(n.assignmentId ?? assignmentId),
+      user_id: Number(n.userId ?? 0), submitted_at: n.submittedAt ?? null,
+      score: n.score ?? null, grade: n.grade ?? null, attempt: n.attempt ?? 0,
+      workflow_state: n.state ?? 'unsubmitted', body: n.body, url: n.url,
+      late: n.late ?? false, missing: n.missing ?? false,
+      submission_comments: (n.commentsConnection?.nodes ?? []).map((c: any) => ({
+        id: Number(c._id ?? 0), comment: c.comment ?? '', created_at: c.createdAt ?? '',
+        author_id: Number(c.author?._id ?? 0), author_name: c.author?.name ?? ''
+      }))
+    } as CanvasSubmission));
   }
 
   async getSubmission(courseId: number, assignmentId: number, userId: number | 'self' = 'self'): Promise<CanvasSubmission> {
-    const response = await this.client.get(
+    return this.restGet<CanvasSubmission>(
       `/courses/${courseId}/assignments/${assignmentId}/submissions/${userId}`,
-      {
-        params: {
-          include: ['submission_comments', 'rubric_assessment', 'assignment']
-        }
-      }
+      { include: ['submission_comments', 'rubric_assessment'] }
     );
-    return response.data;
   }
 
   async submitGrade(args: SubmitGradeArgs): Promise<CanvasSubmission> {
     const { course_id, assignment_id, user_id, grade, comment } = args;
-    const response = await this.client.put(
-      `/courses/${course_id}/assignments/${assignment_id}/submissions/${user_id}`, {
-      submission: {
-        posted_grade: grade,
-        comment: comment ? { text_comment: comment } : undefined
-      }
-    });
-    return response.data;
+    return this.restPut<CanvasSubmission>(
+      `/courses/${course_id}/assignments/${assignment_id}/submissions/${user_id}`,
+      { submission: { posted_grade: grade }, comment: comment ? { text_comment: comment } : undefined }
+    );
   }
 
-  // Student submission with file support
   async submitAssignment(args: SubmitAssignmentArgs): Promise<CanvasAssignmentSubmission> {
     const { course_id, assignment_id, submission_type, body, url, file_ids } = args;
-    
-    const submissionData: any = {
-      submission_type
-    };
-
-    if (body) submissionData.body = body;
-    if (url) submissionData.url = url;
-    if (file_ids && file_ids.length > 0) submissionData.file_ids = file_ids;
-
-    const response = await this.client.post(
+    const sub: any = { submission_type };
+    if (body) sub.body = body;
+    if (url) sub.url = url;
+    if (file_ids?.length) sub.file_ids = file_ids;
+    return this.restPost<CanvasAssignmentSubmission>(
       `/courses/${course_id}/assignments/${assignment_id}/submissions`,
-      { submission: submissionData }
+      { submission: sub }
     );
-    return response.data;
   }
 
-  // ---------------------
-  // FILES (Enhanced)
-  // ---------------------
+  // ─── Files (REST) ─────────────────────────────────────────────────────────
+
   async listFiles(courseId: number, folderId?: number): Promise<CanvasFile[]> {
-    const endpoint = folderId 
-      ? `/folders/${folderId}/files`
-      : `/courses/${courseId}/files`;
-    
-    const response = await this.client.get(endpoint);
-    return response.data;
+    return this.restGet<CanvasFile[]>(folderId ? `/folders/${folderId}/files` : `/courses/${courseId}/files`);
   }
 
   async getFile(fileId: number): Promise<CanvasFile> {
-    const response = await this.client.get(`/files/${fileId}`);
-    return response.data;
+    return this.restGet<CanvasFile>(`/files/${fileId}`);
   }
 
   async uploadFile(args: FileUploadArgs): Promise<CanvasFile> {
-    const { course_id, folder_id, name, size } = args;
-    
-    // Step 1: Get upload URL
-    const uploadEndpoint = folder_id 
-      ? `/folders/${folder_id}/files`
-      : `/courses/${course_id}/files`;
-      
-    const uploadResponse = await this.client.post(uploadEndpoint, {
-      name,
-      size,
-      content_type: args.content_type || 'application/octet-stream'
-    });
-
-    // Note: Actual file upload would require multipart form data handling
-    // This is a simplified version - in practice, you'd need to handle the 
-    // two-step upload process Canvas uses
-    return uploadResponse.data;
+    const ep = args.folder_id ? `/folders/${args.folder_id}/files` : `/courses/${args.course_id}/files`;
+    return this.restPost<CanvasFile>(ep, { name: args.name, size: args.size, content_type: args.content_type ?? 'application/octet-stream' });
   }
 
   async listFolders(courseId: number): Promise<any[]> {
-    const response = await this.client.get(`/courses/${courseId}/folders`);
-    return response.data;
+    return this.restGet<any[]>(`/courses/${courseId}/folders`);
   }
 
-  // ---------------------
-  // PAGES
-  // ---------------------
+  // ─── Pages (REST — GQL Page type has no body/htmlUrl) ────────────────────
+
   async listPages(courseId: number): Promise<CanvasPage[]> {
-    const response = await this.client.get(`/courses/${courseId}/pages`);
-    return response.data;
+    return this.restGet<CanvasPage[]>(`/courses/${courseId}/pages`);
   }
 
   async getPage(courseId: number, pageUrl: string): Promise<CanvasPage> {
-    const response = await this.client.get(`/courses/${courseId}/pages/${pageUrl}`);
-    return response.data;
+    return this.restGet<CanvasPage>(`/courses/${courseId}/pages/${pageUrl}`);
   }
 
-  // ---------------------
-  // CALENDAR EVENTS
-  // ---------------------
+  // ─── Calendar events (REST) ───────────────────────────────────────────────
+
   async listCalendarEvents(startDate?: string, endDate?: string): Promise<CanvasCalendarEvent[]> {
-    const params: any = {
-      type: 'event',
-      all_events: true
-    };
-    
-    if (startDate) params.start_date = startDate;
-    if (endDate) params.end_date = endDate;
-
-    const response = await this.client.get('/calendar_events', { params });
-    return response.data;
+    const p: any = { type: 'event', all_events: true };
+    if (startDate) p.start_date = startDate;
+    if (endDate) p.end_date = endDate;
+    return this.restGet<CanvasCalendarEvent[]>('/calendar_events', p);
   }
 
-  async getUpcomingAssignments(limit: number = 10): Promise<CanvasAssignment[]> {
-    const response = await this.client.get('/users/self/upcoming_events', {
-      params: { limit }
-    });
-    return response.data.filter((event: any) => event.assignment);
+  async getUpcomingAssignments(limit = 10): Promise<CanvasAssignment[]> {
+    const events = await this.restGet<any[]>('/users/self/upcoming_events', { limit });
+    return events.filter((e: any) => e.assignment);
   }
 
-  // ---------------------
-  // RUBRICS
-  // ---------------------
+  // ─── Rubrics (REST) ───────────────────────────────────────────────────────
+
   async listRubrics(courseId: number): Promise<CanvasRubric[]> {
-    const response = await this.client.get(`/courses/${courseId}/rubrics`);
-    return response.data;
+    return this.restGet<CanvasRubric[]>(`/courses/${courseId}/rubrics`);
   }
 
   async getRubric(courseId: number, rubricId: number): Promise<CanvasRubric> {
-    const response = await this.client.get(`/courses/${courseId}/rubrics/${rubricId}`);
-    return response.data;
+    return this.restGet<CanvasRubric>(`/courses/${courseId}/rubrics/${rubricId}`);
   }
 
-  // ---------------------
-  // DASHBOARD
-  // ---------------------
+  // ─── Dashboard (REST) ─────────────────────────────────────────────────────
+
   async getDashboard(): Promise<CanvasDashboard> {
-    const response = await this.client.get('/users/self/dashboard');
-    return response.data;
+    return this.restGet<CanvasDashboard>('/users/self/dashboard');
   }
 
   async getDashboardCards(): Promise<any[]> {
-    const response = await this.client.get('/dashboard/dashboard_cards');
-    return response.data;
+    return this.restGet<any[]>('/dashboard/dashboard_cards');
   }
 
-  // ---------------------
-  // SYLLABUS
-  // ---------------------
+  // ─── Syllabus ─────────────────────────────────────────────────────────────
+
   async getSyllabus(courseId: number): Promise<CanvasSyllabus> {
-    const response = await this.client.get(`/courses/${courseId}`, {
-      params: {
-        include: ['syllabus_body']
+    const data = await this.gql<{ course: { syllabusBody: string } }>(`
+      query GetSyllabus($courseId: ID!) {
+        course(id: $courseId) { syllabusBody }
       }
-    });
-    return {
-      course_id: courseId,
-      syllabus_body: response.data.syllabus_body
-    };
+    `, { courseId: String(courseId) });
+    return { course_id: courseId, syllabus_body: data.course?.syllabusBody ?? '' };
   }
 
-  // ---------------------
-  // CONVERSATIONS/MESSAGING
-  // ---------------------
+  // ─── Conversations (REST) ─────────────────────────────────────────────────
+
   async listConversations(): Promise<CanvasConversation[]> {
-    const response = await this.client.get('/conversations');
-    return response.data;
+    return this.restGet<CanvasConversation[]>('/conversations');
   }
 
   async getConversation(conversationId: number): Promise<CanvasConversation> {
-    const response = await this.client.get(`/conversations/${conversationId}`);
-    return response.data;
+    return this.restGet<CanvasConversation>(`/conversations/${conversationId}`);
   }
 
   async createConversation(recipients: string[], body: string, subject?: string): Promise<CanvasConversation> {
-    const response = await this.client.post('/conversations', {
-      recipients,
-      body,
-      subject
-    });
-    return response.data;
+    return this.restPost<CanvasConversation>('/conversations', { recipients, body, subject });
   }
 
-  // ---------------------
-  // NOTIFICATIONS
-  // ---------------------
+  // ─── Notifications (REST) ─────────────────────────────────────────────────
+
   async listNotifications(): Promise<CanvasNotification[]> {
-    const response = await this.client.get('/users/self/activity_stream');
-    return response.data;
+    return this.restGet<CanvasNotification[]>('/users/self/activity_stream');
   }
 
-  // ---------------------
-  // USERS AND ENROLLMENTS (Enhanced)
-  // ---------------------
+  // ─── Users & enrollments ──────────────────────────────────────────────────
+
   async listUsers(courseId: number): Promise<CanvasUser[]> {
-    const response = await this.client.get(`/courses/${courseId}/users`, {
-      params: {
-        include: ['email', 'enrollments', 'avatar_url']
+    const data = await this.gql<{ course: { usersConnection: { nodes: any[] } } }>(`
+      query ListUsers($courseId: ID!) {
+        course(id: $courseId) {
+          usersConnection {
+            nodes { _id name sortableName shortName email avatarUrl loginId }
+          }
+        }
       }
-    });
-    return response.data;
+    `, { courseId: String(courseId) });
+    return (data.course?.usersConnection?.nodes ?? []).map((n: any) => ({
+      id: Number(n._id), name: n.name, sortable_name: n.sortableName ?? '',
+      short_name: n.shortName ?? '', sis_user_id: null,
+      email: n.email ?? '', avatar_url: n.avatarUrl ?? '', login_id: n.loginId
+    } as CanvasUser));
   }
 
   async getEnrollments(courseId: number): Promise<CanvasEnrollment[]> {
-    const response = await this.client.get(`/courses/${courseId}/enrollments`);
-    return response.data;
+    const data = await this.gql<{ course: { enrollmentsConnection: { nodes: any[] } } }>(`
+      query GetEnrollments($courseId: ID!) {
+        course(id: $courseId) {
+          enrollmentsConnection {
+            nodes {
+              _id type state enrollmentState
+              user { _id name sortableName email avatarUrl }
+              grades { currentScore finalScore currentGrade finalGrade }
+            }
+          }
+        }
+      }
+    `, { courseId: String(courseId) });
+    return (data.course?.enrollmentsConnection?.nodes ?? []).map(n => this.mapEnrollment(n, courseId));
   }
 
   async enrollUser(args: EnrollUserArgs): Promise<CanvasEnrollment> {
-    const { course_id, user_id, role = 'StudentEnrollment', enrollment_state = 'active' } = args;
-    const response = await this.client.post(`/courses/${course_id}/enrollments`, {
-      enrollment: {
-        user_id,
-        type: role,
-        enrollment_state
-      }
+    return this.restPost<CanvasEnrollment>(`/courses/${args.course_id}/enrollments`, {
+      enrollment: { user_id: args.user_id, type: args.role ?? 'StudentEnrollment', enrollment_state: args.enrollment_state ?? 'active' }
     });
-    return response.data;
   }
 
   async unenrollUser(courseId: number, enrollmentId: number): Promise<void> {
-    await this.client.delete(`/courses/${courseId}/enrollments/${enrollmentId}`);
+    await this.restDelete(`/courses/${courseId}/enrollments/${enrollmentId}`);
   }
 
-  // ---------------------
-  // GRADES (Enhanced)
-  // ---------------------
+  // ─── Grades ───────────────────────────────────────────────────────────────
+
   async getCourseGrades(courseId: number): Promise<CanvasEnrollment[]> {
-    const response = await this.client.get(`/courses/${courseId}/enrollments`, {
-      params: {
-        include: ['grades', 'observed_users']
+    const data = await this.gql<{ course: { enrollmentsConnection: { nodes: any[] } } }>(`
+      query GetCourseGrades($courseId: ID!) {
+        course(id: $courseId) {
+          enrollmentsConnection {
+            nodes {
+              _id type state enrollmentState
+              user { _id name }
+              grades { currentScore finalScore currentGrade finalGrade overrideScore overrideGrade }
+            }
+          }
+        }
       }
-    });
-    return response.data;
+    `, { courseId: String(courseId) });
+    return (data.course?.enrollmentsConnection?.nodes ?? []).map(n => this.mapEnrollment(n, courseId));
   }
 
+  // getUserGrades: no currentUser in GQL → use REST
   async getUserGrades(): Promise<any> {
-    const response = await this.client.get('/users/self/grades');
-    return response.data;
+    return this.restGet<any>('/users/self/grades');
   }
 
-  // ---------------------
-  // USER PROFILE (Enhanced)
-  // ---------------------
+  // ─── User profile (REST — no currentUser in GQL on this Canvas version) ──
+
   async getUserProfile(): Promise<CanvasUserProfile> {
-    const response = await this.client.get('/users/self/profile');
-    return response.data;
+    return this.restGet<CanvasUserProfile>('/users/self/profile');
   }
 
   async updateUserProfile(profileData: Partial<CanvasUserProfile>): Promise<CanvasUserProfile> {
-    const response = await this.client.put('/users/self', {
-      user: profileData
-    });
-    return response.data;
+    return this.restPut<CanvasUserProfile>('/users/self', { user: profileData });
   }
 
-  // ---------------------
-  // STUDENT COURSES (Enhanced)
-  // ---------------------
+  // ─── Student courses ──────────────────────────────────────────────────────
+
   async listStudentCourses(): Promise<CanvasCourse[]> {
-    const response = await this.client.get('/courses', {
-      params: {
-        include: ['enrollments', 'total_students', 'term', 'course_progress'],
-        enrollment_state: 'active'
-      }
-    });
-    return response.data;
+    // allCourses already returns courses the user has access to
+    return this.listCourses(false);
   }
 
-  // ---------------------
-  // MODULES (Enhanced)
-  // ---------------------
+  // ─── Modules ──────────────────────────────────────────────────────────────
+
   async listModules(courseId: number): Promise<CanvasModule[]> {
-    const response = await this.client.get(`/courses/${courseId}/modules`, {
-      params: {
-        include: ['items']
+    const data = await this.gql<{ course: { modulesConnection: { nodes: any[] } } }>(`
+      query ListModules($courseId: ID!) {
+        course(id: $courseId) {
+          modulesConnection {
+            nodes {
+              _id name position published requireSequentialProgress unlockAt
+              progression { workflowState completedAt }
+              prerequisites { name type }
+              moduleItems {
+                _id title position indent url moduleItemUrl published
+                content {
+                  __typename
+                  ... on Assignment { _id }
+                  ... on Discussion { _id }
+                  ... on Page { _id }
+                  ... on Quiz { _id }
+                  ... on File { _id }
+                }
+              }
+            }
+          }
+        }
       }
-    });
-    return response.data;
+    `, { courseId: String(courseId) });
+    return (data.course?.modulesConnection?.nodes ?? []).map(n => this.mapModule(n));
   }
 
   async getModule(courseId: number, moduleId: number): Promise<CanvasModule> {
-    const response = await this.client.get(`/courses/${courseId}/modules/${moduleId}`, {
-      params: {
-        include: ['items']
-      }
-    });
-    return response.data;
+    const modules = await this.listModules(courseId);
+    const mod = modules.find(m => m.id === moduleId);
+    if (!mod) throw new CanvasAPIError(`Module ${moduleId} not found`, 404);
+    return mod;
   }
 
   async listModuleItems(courseId: number, moduleId: number): Promise<CanvasModuleItem[]> {
-    const response = await this.client.get(`/courses/${courseId}/modules/${moduleId}/items`, {
-      params: {
-        include: ['content_details']
-      }
-    });
-    return response.data;
+    const mod = await this.getModule(courseId, moduleId);
+    return mod.items ?? [];
   }
 
   async getModuleItem(courseId: number, moduleId: number, itemId: number): Promise<CanvasModuleItem> {
-    const response = await this.client.get(`/courses/${courseId}/modules/${moduleId}/items/${itemId}`, {
-      params: {
-        include: ['content_details']
-      }
-    });
-    return response.data;
+    const items = await this.listModuleItems(courseId, moduleId);
+    const item = items.find(i => i.id === itemId);
+    if (!item) throw new CanvasAPIError(`Module item ${itemId} not found`, 404);
+    return item;
   }
 
   async markModuleItemComplete(courseId: number, moduleId: number, itemId: number): Promise<void> {
-    await this.client.put(`/courses/${courseId}/modules/${moduleId}/items/${itemId}/done`);
+    await this.restPut(`/courses/${courseId}/modules/${moduleId}/items/${itemId}/done`);
   }
 
-  // ---------------------
-  // DISCUSSION TOPICS (Enhanced)
-  // ---------------------
+  // ─── Discussions ──────────────────────────────────────────────────────────
+
   async listDiscussionTopics(courseId: number): Promise<CanvasDiscussionTopic[]> {
-    const response = await this.client.get(`/courses/${courseId}/discussion_topics`, {
-      params: {
-        include: ['assignment']
+    const data = await this.gql<{ course: { discussionsConnection: { nodes: any[] } } }>(`
+      query ListDiscussions($courseId: ID!) {
+        course(id: $courseId) {
+          discussionsConnection(filter: { isAnnouncement: false }) {
+            nodes {
+              _id title message postedAt requireInitialPost userCount
+              isAnnouncement assignment { _id name }
+            }
+          }
+        }
       }
-    });
-    return response.data;
+    `, { courseId: String(courseId) });
+    return (data.course?.discussionsConnection?.nodes ?? []).map((n: any) => ({
+      id: Number(n._id), title: n.title ?? '', message: n.message ?? '',
+      html_url: '', posted_at: n.postedAt ?? '',
+      assignment_id: n.assignment ? Number(n.assignment._id) : null,
+      discussion_type: 'side_comment', require_initial_post: n.requireInitialPost ?? false,
+      user_has_posted: false, discussion_subentry_count: 0,
+      read_state: 'unread' as const, unread_count: 0
+    } as CanvasDiscussionTopic));
   }
 
   async getDiscussionTopic(courseId: number, topicId: number): Promise<CanvasDiscussionTopic> {
-    const response = await this.client.get(`/courses/${courseId}/discussion_topics/${topicId}`, {
-      params: {
-        include: ['assignment']
+    const topics = await this.listDiscussionTopics(courseId);
+    const topic = topics.find(t => t.id === topicId);
+    if (!topic) throw new CanvasAPIError(`Discussion topic ${topicId} not found`, 404);
+    return topic;
+  }
+
+  async postToDiscussion(_courseId: number, topicId: number, message: string): Promise<any> {
+    const data = await this.gql<{ createDiscussionEntry: { discussionEntry: any; errors: any[] } }>(`
+      mutation PostDiscussion($topicId: ID!, $message: String!) {
+        createDiscussionEntry(input: { discussionTopicId: $topicId, message: $message }) {
+          discussionEntry { _id message createdAt }
+          errors { attribute message }
+        }
       }
-    });
-    return response.data;
+    `, { topicId: String(topicId), message });
+    if (data.createDiscussionEntry.errors?.length) {
+      throw new CanvasAPIError(`postToDiscussion: ${data.createDiscussionEntry.errors.map((e: any) => e.message).join('; ')}`);
+    }
+    return data.createDiscussionEntry.discussionEntry;
   }
 
-  async postToDiscussion(courseId: number, topicId: number, message: string): Promise<any> {
-    const response = await this.client.post(`/courses/${courseId}/discussion_topics/${topicId}/entries`, {
-      message
-    });
-    return response.data;
-  }
+  // ─── Announcements ────────────────────────────────────────────────────────
 
-  // ---------------------
-  // ANNOUNCEMENTS (Enhanced)
-  // ---------------------
   async listAnnouncements(courseId: string): Promise<CanvasAnnouncement[]> {
-    const response = await this.client.get(`/courses/${courseId}/discussion_topics`, {
-      params: {
-        only_announcements: true,
-        include: ['assignment']
+    const data = await this.gql<{ course: { discussionsConnection: { nodes: any[] } } }>(`
+      query ListAnnouncements($courseId: ID!) {
+        course(id: $courseId) {
+          discussionsConnection(filter: { isAnnouncement: true }) {
+            nodes { _id title message postedAt }
+          }
+        }
       }
-    });
-    return response.data;
+    `, { courseId });
+    return (data.course?.discussionsConnection?.nodes ?? []).map((n: any) => ({
+      id: Number(n._id), title: n.title ?? '', message: n.message ?? '',
+      posted_at: n.postedAt ?? '', html_url: '',
+      user_has_posted: false, discussion_subentry_count: 0
+    } as CanvasAnnouncement));
   }
 
-  // ---------------------
-  // QUIZZES (Enhanced)
-  // ---------------------
+  // ─── Quizzes (REST) ───────────────────────────────────────────────────────
+
   async listQuizzes(courseId: string): Promise<CanvasQuiz[]> {
-    const response = await this.client.get(`/courses/${courseId}/quizzes`);
-    return response.data;
+    return this.restGet<CanvasQuiz[]>(`/courses/${courseId}/quizzes`);
   }
 
   async getQuiz(courseId: string, quizId: number): Promise<CanvasQuiz> {
-    const response = await this.client.get(`/courses/${courseId}/quizzes/${quizId}`);
-    return response.data;
+    return this.restGet<CanvasQuiz>(`/courses/${courseId}/quizzes/${quizId}`);
   }
 
   async createQuiz(courseId: number, quizData: Partial<CanvasQuiz>): Promise<CanvasQuiz> {
-    const response = await this.client.post(`/courses/${courseId}/quizzes`, {
-      quiz: quizData
-    });
-    return response.data;
+    return this.restPost<CanvasQuiz>(`/courses/${courseId}/quizzes`, { quiz: quizData });
   }
 
   async updateQuiz(courseId: number, quizId: number, quizData: Partial<CanvasQuiz>): Promise<CanvasQuiz> {
-    const response = await this.client.put(`/courses/${courseId}/quizzes/${quizId}`, {
-      quiz: quizData
-    });
-    return response.data;
+    return this.restPut<CanvasQuiz>(`/courses/${courseId}/quizzes/${quizId}`, { quiz: quizData });
   }
 
   async deleteQuiz(courseId: number, quizId: number): Promise<void> {
-    await this.client.delete(`/courses/${courseId}/quizzes/${quizId}`);
+    await this.restDelete(`/courses/${courseId}/quizzes/${quizId}`);
   }
 
   async startQuizAttempt(courseId: number, quizId: number): Promise<any> {
-    const response = await this.client.post(`/courses/${courseId}/quizzes/${quizId}/submissions`);
-    return response.data;
+    return this.restPost<any>(`/courses/${courseId}/quizzes/${quizId}/submissions`);
   }
 
   async submitQuizAttempt(courseId: number, quizId: number, submissionId: number, answers: any): Promise<any> {
-    const response = await this.client.post(
+    return this.restPost<any>(
       `/courses/${courseId}/quizzes/${quizId}/submissions/${submissionId}/complete`,
       { quiz_submissions: [{ attempt: 1, questions: answers }] }
     );
-    return response.data;
   }
 
-  // ---------------------
-  // SCOPES (Enhanced)
-  // ---------------------
+  // ─── Token scopes (REST) ──────────────────────────────────────────────────
+
   async listTokenScopes(accountId: number, groupBy?: string): Promise<CanvasScope[]> {
-    const params: Record<string, string> = {};
-    if (groupBy) {
-      params.group_by = groupBy;
-    }
-
-    const response = await this.client.get(`/accounts/${accountId}/scopes`, { params });
-    return response.data;
+    const p: Record<string, string> = {};
+    if (groupBy) p.group_by = groupBy;
+    return this.restGet<CanvasScope[]>(`/accounts/${accountId}/scopes`, p);
   }
 
-  // ---------------------
-  // ACCOUNT MANAGEMENT (New)
-  // ---------------------
+  // ─── Account management (REST) ────────────────────────────────────────────
+
   async getAccount(accountId: number): Promise<CanvasAccount> {
-    const response = await this.client.get(`/accounts/${accountId}`);
-    return response.data;
+    return this.restGet<CanvasAccount>(`/accounts/${accountId}`);
   }
 
   async listAccountCourses(args: ListAccountCoursesArgs): Promise<CanvasCourse[]> {
     const { account_id, ...params } = args;
-    const response = await this.client.get(`/accounts/${account_id}/courses`, { params });
-    return response.data;
+    return this.restGet<CanvasCourse[]>(`/accounts/${account_id}/courses`, params as any);
   }
 
   async listAccountUsers(args: ListAccountUsersArgs): Promise<CanvasUser[]> {
     const { account_id, ...params } = args;
-    const response = await this.client.get(`/accounts/${account_id}/users`, { params });
-    return response.data;
+    return this.restGet<CanvasUser[]>(`/accounts/${account_id}/users`, params as any);
   }
 
   async createUser(args: CreateUserArgs): Promise<CanvasUser> {
     const { account_id, ...userData } = args;
-    const response = await this.client.post(`/accounts/${account_id}/users`, userData);
-    return response.data;
+    return this.restPost<CanvasUser>(`/accounts/${account_id}/users`, userData);
   }
 
   async listSubAccounts(accountId: number): Promise<CanvasAccount[]> {
-    const response = await this.client.get(`/accounts/${accountId}/sub_accounts`);
-    return response.data;
+    return this.restGet<CanvasAccount[]>(`/accounts/${accountId}/sub_accounts`);
   }
 
-  // ---------------------
-  // ACCOUNT REPORTS (New)
-  // ---------------------
   async getAccountReports(accountId: number): Promise<any[]> {
-    const response = await this.client.get(`/accounts/${accountId}/reports`);
-    return response.data;
+    return this.restGet<any[]>(`/accounts/${accountId}/reports`);
   }
 
   async createAccountReport(args: CreateReportArgs): Promise<CanvasAccountReport> {
     const { account_id, report, parameters } = args;
-    const response = await this.client.post(`/accounts/${account_id}/reports/${report}`, {
-      parameters: parameters || {}
-    });
-    return response.data;
+    return this.restPost<CanvasAccountReport>(`/accounts/${account_id}/reports/${report}`, { parameters: parameters ?? {} });
   }
 
   async getAccountReport(accountId: number, reportType: string, reportId: number): Promise<CanvasAccountReport> {
-    const response = await this.client.get(`/accounts/${accountId}/reports/${reportType}/${reportId}`);
-    return response.data;
+    return this.restGet<CanvasAccountReport>(`/accounts/${accountId}/reports/${reportType}/${reportId}`);
   }
 }

@@ -823,6 +823,29 @@ const RAW_TOOLS: Tool[] = [
       },
       required: ["account_id", "report"]
     }
+  },
+
+  // GraphQL passthrough
+  {
+    name: "canvas_graphql",
+    description: "Execute a custom GraphQL query or mutation directly against the Canvas API. Use this when you need multiple related resources in one request, or when existing tools don't cover your data needs. Call canvas_graphql_schema first to understand available types and fields.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "GraphQL query or mutation document string" },
+        variables: { type: "object", description: "Optional variables referenced in the query (keys match $variable names)" }
+      },
+      required: ["query"]
+    }
+  },
+  {
+    name: "canvas_graphql_schema",
+    description: "Return the Canvas GraphQL schema reference — root queries, types, fields, mutations, and example queries. Call this before writing a canvas_graphql query so you know what is available.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: []
+    }
   }
 ];
 
@@ -974,6 +997,197 @@ const TOOLS: Tool[] = RAW_TOOLS.map((tool) => ({
   inputSchema: optimizeToolInputSchema(tool),
   annotations: optimizeToolAnnotations(tool.name)
 }));
+
+// ─── Canvas GraphQL schema reference ────────────────────────────────────────
+// Curated for LLM use: omits Relay internals, focuses on fields that exist.
+// IDs: always pass _id values (legacy integer-as-string) in variables, not the
+// base64 Relay `id`. Connections expose `.nodes[]` for simple iteration.
+// Schema verified via introspection against fhict.instructure.com (Canvas 2025)
+const CANVAS_GRAPHQL_SCHEMA = `
+CANVAS GRAPHQL SCHEMA REFERENCE  (verified against this Canvas instance)
+Endpoint: POST https://{domain}/api/graphql  — auth handled by the MCP server.
+
+── ID RULES ────────────────────────────────────────────────────────────────
+Always pass _id (legacy integer ID, as a string) in variables, e.g. "123".
+Never use the id field (Relay global ID) as a variable.
+
+── ROOT QUERIES ────────────────────────────────────────────────────────────
+allCourses: [Course]             # courses the current user can access (NO args)
+course(id: ID!): Course          # single course by _id string
+assignment(id: ID!): Assignment  # global assignment lookup
+submission(id: ID, assignmentId: ID, userId: ID): Submission
+user(id: ID!): User              # requires the user's _id
+account(id: ID, sisId: String): Account
+term(id: ID, sisId: String): Term
+rubric(id: ID!): Rubric
+legacyNode(_id: ID!, type: NodeType!): Node   # generic lookup by legacy ID
+
+NOTE: There is NO currentUser query on this Canvas version.
+      Use REST tools (canvas_get_user_profile, canvas_get_user_grades) for
+      current-user info, then use user(id: $id) in GraphQL if needed.
+
+── Course ──────────────────────────────────────────────────────────────────
+_id  name  courseCode  state  accountId  startAt  endAt  syllabusBody  sisId
+term { _id name startAt endAt }
+usersConnection: UserConnection
+enrollmentsConnection: EnrollmentConnection
+assignmentsConnection: AssignmentConnection
+assignment(id: ID!): Assignment
+assignmentGroupsConnection: AssignmentGroupConnection
+modulesConnection(filter: ModuleFilterInput): ModuleConnection
+module(id: ID!): Module
+discussionsConnection(filter: DiscussionFilter): DiscussionConnection
+  # DiscussionFilter: { isAnnouncement: Boolean }  ← key filter field
+pagesConnection: PageConnection
+filesConnection: FileConnection
+foldersConnection: FolderConnection
+rubricsConnection: RubricConnection
+quizzesConnection: QuizConnection
+sectionsConnection: SectionConnection
+submissionsConnection: SubmissionConnection
+
+── User ────────────────────────────────────────────────────────────────────
+_id  name  sortableName  shortName  firstName  lastName  email
+avatarUrl  loginId  sisId  pronouns
+enrollmentsConnection: EnrollmentConnection
+favoriteCoursesConnection: CourseConnection
+
+── Assignment ──────────────────────────────────────────────────────────────
+_id  name  description  dueAt  lockAt  unlockAt  pointsPossible
+position  submissionTypes  htmlUrl  published  gradingType  state
+courseId  sisId
+assignmentGroup { _id name groupWeight }
+rubric { _id title pointsPossible
+  criteria { _id description points ratings { _id description points } } }
+submissionsConnection: SubmissionConnection
+discussion: Discussion   # if the assignment is a graded discussion
+
+── Submission ──────────────────────────────────────────────────────────────
+_id  userId  assignmentId  submittedAt  score  grade  attempt
+state  body  url  late  missing  submissionType  gradedAt
+commentsConnection: SubmissionCommentConnection   # NOTE: commentsConnection, not submissionComments
+  nodes { _id comment createdAt author { _id name } }
+user: User
+assignment: Assignment
+
+── Module ──────────────────────────────────────────────────────────────────
+_id  name  position  published  requireSequentialProgress  unlockAt
+requirementCount
+progression { workflowState  completedAt  locked  unlocked  started  completed }
+prerequisites { _id name }
+moduleItems: [ModuleItem]            # direct list field
+moduleItemsConnection: ModuleItemConnection
+
+── ModuleItem ──────────────────────────────────────────────────────────────
+_id  title  position  indent  url  moduleItemUrl  published
+content: ModuleItemInterface         # use __typename to detect type:
+  __typename can be: Assignment | Discussion | Page | Quiz | File |
+                     ExternalTool | ExternalUrl | SubHeader
+
+── Discussion (used for both discussions AND announcements) ─────────────────
+_id  title  message  postedAt  published  isAnnouncement
+requireInitialPost  userCount  graded  pointsPossible
+assignment { _id name }
+author { _id name }
+discussionEntriesConnection: DiscussionEntryConnection
+  nodes { _id message createdAt author { _id name } }
+
+── Page ────────────────────────────────────────────────────────────────────
+_id  title  published  createdAt  updatedAt  todoDate
+NOTE: Page body/htmlUrl are NOT available in GraphQL — use REST canvas_get_page.
+
+── Enrollment ──────────────────────────────────────────────────────────────
+_id  type  state  enrollmentState  userId
+user { _id name email avatarUrl sortableName }
+course { _id name courseCode }
+grades {
+  currentScore  finalScore  currentGrade  finalGrade
+  overrideScore  overrideGrade
+  unpostedCurrentScore  unpostedFinalScore
+}
+role { _id label }
+
+── AssignmentGroup ─────────────────────────────────────────────────────────
+_id  name  position  groupWeight
+assignmentsConnection: AssignmentConnection
+
+── MUTATIONS ───────────────────────────────────────────────────────────────
+createAssignment(input: CreateAssignmentInput!) { assignment  errors { attribute message } }
+  Input fields: courseId*  name*  description  dueAt  lockAt  unlockAt
+                pointsPossible  gradingType  submissionTypes  published
+
+updateAssignment(input: UpdateAssignmentInput!) { assignment  errors { attribute message } }
+  Input fields: id*  name  description  dueAt  lockAt  unlockAt
+                pointsPossible  gradingType  submissionTypes  published
+
+deleteAssignment(input: { id: ID! }) { assignment  errors { attribute message } }
+
+createDiscussionEntry(input: { discussionTopicId: ID!, message: String! }) {
+  discussionEntry { _id message createdAt }
+  errors { attribute message }
+}
+
+── EXAMPLE QUERIES ─────────────────────────────────────────────────────────
+# Assignments + modules in one request
+query CourseOverview($courseId: ID!) {
+  course(id: $courseId) {
+    name syllabusBody
+    assignmentsConnection {
+      nodes { _id name dueAt pointsPossible submissionTypes published state }
+    }
+    modulesConnection {
+      nodes {
+        _id name published position
+        progression { workflowState }
+        moduleItems {
+          _id title position published moduleItemUrl
+          content { __typename ... on Assignment { _id } ... on Page { _id } }
+        }
+      }
+    }
+  }
+}
+
+# All courses with grades via enrollmentsConnection
+query CoursesWithGrades {
+  allCourses {
+    _id name courseCode state
+    enrollmentsConnection {
+      nodes {
+        type state
+        grades { currentScore currentGrade finalScore finalGrade }
+      }
+    }
+  }
+}
+
+# Discussions and announcements separately
+query DiscussionsAndAnnouncements($courseId: ID!) {
+  course(id: $courseId) {
+    discussions: discussionsConnection(filter: { isAnnouncement: false }) {
+      nodes { _id title postedAt isAnnouncement assignment { _id name } }
+    }
+    announcements: discussionsConnection(filter: { isAnnouncement: true }) {
+      nodes { _id title message postedAt }
+    }
+  }
+}
+
+# Submissions for an assignment
+query AssignmentSubmissions($courseId: ID!, $assignmentId: ID!) {
+  course(id: $courseId) {
+    assignment(id: $assignmentId) {
+      name pointsPossible
+      submissionsConnection {
+        nodes {
+          _id userId submittedAt score grade state late missing
+          commentsConnection { nodes { _id comment createdAt author { _id name } } }
+        }
+      }
+    }
+  }
+}
+`.trim();
 
 export class CanvasMCPServer {
   private readonly server: Server;
@@ -1877,6 +2091,22 @@ export class CanvasMCPServer {
             };
           }
           
+          // GraphQL passthrough
+          case "canvas_graphql": {
+            const { query, variables } = args as { query: string; variables?: Record<string, unknown> };
+            if (!query) throw new Error("Missing required field: query");
+            const result = await this.client.gql<unknown>(query, variables);
+            return {
+              content: [{ type: "text", text: this.serializeToolOutput(result, includeRaw) }]
+            };
+          }
+
+          case "canvas_graphql_schema": {
+            return {
+              content: [{ type: "text", text: CANVAS_GRAPHQL_SCHEMA }]
+            };
+          }
+
           default:
             throw new Error(`Unknown tool: ${toolName}`);
         }
